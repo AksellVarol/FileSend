@@ -16,6 +16,12 @@ object UiState {
     @Volatile var error: String? = null
     @Volatile var busy: Boolean = false
 
+    /** Live Persian status line of the upload start sequence / progress. */
+    @Volatile var status: String = ""
+
+    /** Engine owning the visible Picofile WebView; set by UploadService. */
+    @Volatile var engine: PicoEngine? = null
+
     @Volatile var listener: (() -> Unit)? = null
 
     fun notifyChanged() {
@@ -25,6 +31,7 @@ object UiState {
     fun resetToPick() {
         step = 1
         percent = 0
+        status = ""
         speedBps = 0.0
         etaSec = -1
         busy = false
