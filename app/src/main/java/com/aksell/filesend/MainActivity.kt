@@ -164,10 +164,30 @@ class MainActivity : Activity() {
         root.addView(linkPanel)
         root.addView(buildHistory())
 
-        return ScrollView(this).apply {
+        // v0.1.2: Picofile page hidden again (clean approved screen), but
+        // the WebView stays ATTACHED to the window at full size behind the
+        // opaque UI with alpha 0 — never GONE/INVISIBLE/detached, which is
+        // what likely throttled it in v0.1.0 (stuck at 0%). Behind the
+        // ScrollView it cannot intercept touches.
+        webContainer = FrameLayout(this).apply {
+            alpha = 0f
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val frame = FrameLayout(this)
+        frame.addView(
+            webContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        frame.addView(ScrollView(this).apply {
             setBackgroundColor(pal.bg)
             addView(root)
-        }
+        })
+        return frame
     }
 
     private fun buildHeader(): View {
@@ -405,18 +425,6 @@ class MainActivity : Activity() {
             layoutParams = lp(top = 18)
         }
         panel.addView(statusTv)
-
-        // The Picofile page itself, visible: an invisible WebView got its
-        // timers throttled and the upload never started (v0.1.0, stuck 0%).
-        panel.addView(tv("صفحه پیکوفایل", 12f, pal.muted, bold = true).apply {
-            layoutParams = lp(top = 18, bottom = 8)
-        })
-        webContainer = FrameLayout(this).apply {
-            background = roundedStroke(pal.surface, pal.border, 16f, this@MainActivity)
-            clipToOutline = true
-            layoutParams = lp(h = dp(280))
-        }
-        panel.addView(webContainer)
 
         panel.addView(
             tv(
