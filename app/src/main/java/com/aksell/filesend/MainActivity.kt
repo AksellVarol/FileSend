@@ -56,6 +56,8 @@ class MainActivity : Activity() {
     private lateinit var progressFill: View
     private lateinit var speedTv: TextView
     private lateinit var etaTv: TextView
+    private lateinit var statusTv: TextView
+    private lateinit var webContainer: FrameLayout
 
     private lateinit var linkTv: TextView
     private lateinit var linkWarnTv: TextView
@@ -91,11 +93,25 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         render()
+        attachWebView()
     }
 
     override fun onDestroy() {
         if (UiState.listener === myListener) UiState.listener = null
+        UiState.engine?.detach()
         super.onDestroy()
+    }
+
+    private fun attachWebView() {
+        if (!::webContainer.isInitialized) return
+        if (UiState.step != 2) return
+        val engine = UiState.engine ?: return
+        if (engine.currentWebView() == null) {
+            // Service may not have created it yet; retry shortly.
+            webContainer.postDelayed({ attachWebView() }, 500)
+            return
+        }
+        engine.attachTo(webContainer, this)
     }
 
     // ---------------- UI construction ----------------
@@ -166,7 +182,7 @@ class MainActivity : Activity() {
         val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(tv("ارسال فایل", 25f, Color.WHITE, bold = true))
-        titles.addView(tv("بدون VPN آپلود کن، لینک بگیر", 13f, Color.argb(225, 255, 255, 255)).apply {
+        titles.addView(tv("آپلود کن، لینک بگیر", 13f, Color.argb(225, 255, 255, 255)).apply {
             layoutParams = lp(top = 5)
         })
         titleRow.addView(titles, lp(w = 0, weight = 1f))
@@ -293,7 +309,7 @@ class MainActivity : Activity() {
         selectedCard.addView(tv("✓", 18f, pal.green, bold = true))
         panel.addView(selectedCard)
 
-        startBtn = btn("شروع آپلود بدون VPN", pal.greenBright, Color.WHITE, 17f).apply {
+        startBtn = btn("شروع آپلود", pal.greenBright, Color.WHITE, 17f).apply {
             layoutParams = lp(h = dp(56), top = 14)
             visibility = View.GONE
             setOnClickListener { startUpload() }
@@ -385,11 +401,28 @@ class MainActivity : Activity() {
         infoRow.addView(etaTv)
         panel.addView(infoRow)
 
+        statusTv = tv("", 14f, pal.text, bold = true, gravity = Gravity.CENTER).apply {
+            layoutParams = lp(top = 18)
+        }
+        panel.addView(statusTv)
+
+        // The Picofile page itself, visible: an invisible WebView got its
+        // timers throttled and the upload never started (v0.1.0, stuck 0%).
+        panel.addView(tv("صفحه پیکوفایل", 12f, pal.muted, bold = true).apply {
+            layoutParams = lp(top = 18, bottom = 8)
+        })
+        webContainer = FrameLayout(this).apply {
+            background = roundedStroke(pal.surface, pal.border, 16f, this@MainActivity)
+            clipToOutline = true
+            layoutParams = lp(h = dp(280))
+        }
+        panel.addView(webContainer)
+
         panel.addView(
             tv(
-                "آپلود در پس‌زمینه ادامه دارد.\nاگه اینترنت قطع شد، از همون‌جا ادامه می‌ده.",
+                "تا وقتی اپ بازه آپلود جلو می‌ره.\nاگه اپ رو ببندی یا صفحه خاموش بشه، ممکنه آپلود بایسته؛ این بخش هنوز تست نشده.",
                 13f, pal.muted, gravity = Gravity.CENTER
-            ).apply { layoutParams = lp(top = 30) }
+            ).apply { layoutParams = lp(top = 20) }
         )
         panel.addView(btn("لغو آپلود", pal.surface, pal.text, 15f).apply {
             background = roundedStroke(pal.surface, pal.border, 16f, this@MainActivity)
@@ -541,6 +574,8 @@ class MainActivity : Activity() {
         }
         speedTv.text = Format.faSpeed(UiState.speedBps)
         etaTv.text = Format.faEta(UiState.etaSec)
+        statusTv.text = UiState.status
+        if (step == 2) attachWebView()
 
         // link panel
         val result = currentResult()
