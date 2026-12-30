@@ -19,7 +19,7 @@ object UiState {
     /** Live Persian status line of the upload start sequence / progress. */
     @Volatile var status: String = ""
 
-    /** Engine owning the visible Picofile WebView; set by UploadService. */
+    /** Engine owning the hidden-but-attached Picofile WebView; set by UploadService. */
     @Volatile var engine: PicoEngine? = null
 
     @Volatile var listener: (() -> Unit)? = null
