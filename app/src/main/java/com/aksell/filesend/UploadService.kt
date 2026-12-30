@@ -51,6 +51,7 @@ class UploadService : Service() {
     override fun onCreate() {
         super.onCreate()
         engine = PicoEngine(applicationContext)
+        UiState.engine = engine
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
@@ -145,12 +146,19 @@ class UploadService : Service() {
         UiState.fileName = job.name
         UiState.fileSize = job.size
         UiState.error = null
+        UiState.status = "در حال باز کردن پیکوفایل…"
         UiState.notifyChanged()
         lastLoaded = -1
         speedEma = 0.0
         updateNotification("در حال آپلود", job.name, 0)
 
         engine.upload(job.uri, job.size, object : PicoEngine.UploadCallback {
+            override fun onStatus(message: String) {
+                UiState.status = message
+                UiState.notifyChanged()
+                updateNotification("ارسال فایل", message, UiState.percent)
+            }
+
             override fun onProgress(percent: Int, loadedBytes: Long, totalBytes: Long) {
                 val now = System.currentTimeMillis()
                 if (loadedBytes >= 0 && lastLoaded >= 0 && now > lastLoadedAt) {
@@ -197,8 +205,12 @@ class UploadService : Service() {
             }
 
             override fun onError(message: String) {
+                // Error must reach the visible UI (pick panel error line),
+                // not only a notification.
                 UiState.error = message
+                UiState.status = message
                 if (UiState.step == 2) UiState.step = 1
+                UiState.notifyChanged()
                 notifyResult("آپلود انجام نشد", message)
                 jobFinished()
             }
