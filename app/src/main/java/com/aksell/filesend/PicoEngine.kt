@@ -6,6 +6,8 @@ import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -78,6 +80,8 @@ class PicoEngine(private val context: Context) {
     private var suppliedAt = 0L
     private var retriedSelection = false
     private var termsClicked = false
+    private var termsClickedAt = 0L
+    private var termsAttempts = 0
     private var sawPercent = false
     private var lastPercent = -1
     private var lastProgressAt = 0L
@@ -120,23 +124,97 @@ class PicoEngine(private val context: Context) {
         })()
     """.trimIndent()
 
-    // Attempt 1/3: click the file input. Attempt 2: click the dropzone text
-    // element, in case the page wires selection through it instead.
+    // Auto-start sequence (v0.1.2): Akxell reported v0.1.1 upload only
+    // started after HE tapped the visible page, so a bare JS
+    // input[type=file].click() is not enough (no user activation).
+    // Attempts: 1 JS input click, 2 JS click dropzone/label/«آپلود فایل»
+    // button, 3 real MotionEvent touch on that element, 4 real touch on
+    // the file input's label/parent, 5 JS input click again.
     private fun clickSelectJs(attempt: Int): String = """
         (function(){
           var i=document.querySelector('input[type=file]');
           if($attempt===2){
-            var els=document.querySelectorAll('div,span,p,label,button');
+            var best=null,bestLen=1e9;
+            var els=document.querySelectorAll('button,a,label,div,span,p');
             for(var j=0;j<els.length;j++){
-              var label=(els[j].innerText||'');
-              if(label.indexOf('فایل‌ها را اینجا رها کنید')>=0 ||
-                 label.indexOf('از کامپیوتر انتخاب کنید')>=0){ els[j].click(); return 'dropzone'; }
+              var label=(els[j].innerText||'').trim();
+              if(label.indexOf('آپلود فایل')>=0 ||
+                 label.indexOf('فایل‌ها را اینجا رها کنید')>=0 ||
+                 label.indexOf('از کامپیوتر انتخاب کنید')>=0 ||
+                 label.indexOf('انتخاب فایل')>=0){
+                if(label.length<bestLen){bestLen=label.length;best=els[j];}
+              }
             }
+            if(best){ best.click(); return 'element'; }
           }
           if(i){ i.click(); return 'input'; }
           return 'none';
         })()
     """.trimIndent()
+
+    // Center rect (CSS px) + viewport width of the element to really touch.
+    // mode 'select': dropzone/«آپلود فایل» button; 'input': file input
+    // label/parent; 'terms': «تایید و ادامه» button; 'check': checkbox.
+    private fun rectJs(mode: String): String = """
+        (function(){
+          var el=null;
+          if('$mode'==='input'){
+            var i=document.querySelector('input[type=file]');
+            if(i){ el=(i.labels&&i.labels[0])||i.parentElement||i; }
+          } else if('$mode'==='check'){
+            el=document.querySelector('input[type=checkbox]');
+            if(el&&(el.labels&&el.labels[0])) el=el.labels[0];
+          } else {
+            var want=('$mode'==='terms')?['تایید و ادامه']:
+              ['آپلود فایل','فایل‌ها را اینجا رها کنید','از کامپیوتر انتخاب کنید','انتخاب فایل'];
+            var bestLen=1e9;
+            var els=document.querySelectorAll('button,a,label,div,span,p');
+            for(var j=0;j<els.length;j++){
+              var label=(els[j].innerText||els[j].value||'').trim();
+              for(var k=0;k<want.length;k++){
+                if(label.indexOf(want[k])>=0 && label.length<bestLen){
+                  bestLen=label.length; el=els[j];
+                }
+              }
+            }
+          }
+          if(!el) return 'none';
+          el.scrollIntoView({block:'center'});
+          var r=el.getBoundingClientRect();
+          if(r.width<2||r.height<2) return 'none';
+          return (r.left+r.width/2)+','+(r.top+r.height/2)+','+window.innerWidth;
+        })()
+    """.trimIndent()
+
+    /** Real touch (user activation) at CSS-px coords inside the WebView. */
+    private fun dispatchTouch(cssX: Float, cssY: Float, innerWidth: Float) {
+        val wv = webView ?: return
+        if (innerWidth <= 0 || wv.width == 0) return
+        val scale = wv.width / innerWidth
+        val x = cssX * scale
+        val y = cssY * scale
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(now, now + 80, MotionEvent.ACTION_UP, x, y, 0)
+        wv.dispatchTouchEvent(down)
+        wv.dispatchTouchEvent(up)
+        down.recycle(); up.recycle()
+    }
+
+    private fun touchElement(mode: String) {
+        webView?.evaluateJavascript(rectJs(mode)) { result ->
+            if (finished || result == null) return@evaluateJavascript
+            val clean = result.trim('"')
+            val parts = clean.split(",")
+            if (parts.size == 3) {
+                val x = parts[0].toFloatOrNull() ?: return@evaluateJavascript
+                val y = parts[1].toFloatOrNull() ?: return@evaluateJavascript
+                val iw = parts[2].toFloatOrNull() ?: return@evaluateJavascript
+                // Let scrollIntoView settle before touching.
+                handler.postDelayed({ if (!finished) dispatchTouch(x, y, iw) }, 250)
+            }
+        }
+    }
 
     private val dispatchChangeJs = """
         (function(){
@@ -357,6 +435,7 @@ class PicoEngine(private val context: Context) {
         suppliedAt = 0L
         retriedSelection = false
         termsClicked = false
+        termsAttempts = 0
         sawPercent = false
         lastPercent = -1
         completeSince = 0L
@@ -374,10 +453,14 @@ class PicoEngine(private val context: Context) {
         if (finished || uploadCb == null || chooserSupplied || sawPercent) return
         clickAttempts++
         status("فایل رو به صفحه می‌دم… (تلاش ${clickAttempts})")
-        webView?.evaluateJavascript(clickSelectJs(clickAttempts), null)
+        when (clickAttempts) {
+            3 -> touchElement("select")
+            4 -> touchElement("input")
+            else -> webView?.evaluateJavascript(clickSelectJs(clickAttempts), null)
+        }
         handler.postDelayed({
             if (finished || chooserSupplied || sawPercent) return@postDelayed
-            if (clickAttempts < 3) {
+            if (clickAttempts < 5) {
                 tryClickSelect()
             } else {
                 fail(
@@ -385,7 +468,7 @@ class PicoEngine(private val context: Context) {
                         "دوباره تلاش کن."
                 )
             }
-        }, 8000)
+        }, 6000)
     }
 
     private fun retrySelectionOnce() {
@@ -396,6 +479,7 @@ class PicoEngine(private val context: Context) {
         lastPercent = -1
         clickAttempts = 0
         termsClicked = false
+        termsAttempts = 0
         status("آپلود شروع نشد؛ یک بار دیگه فایل رو به صفحه می‌دم…")
         webView?.evaluateJavascript("window.__fsTerms=false;", null)
         tryClickSelect()
@@ -520,10 +604,20 @@ class PicoEngine(private val context: Context) {
 
         // Terms modal: only when it is actually present, once per appearance.
         if (text.contains("تایید و ادامه")) {
-            if (!termsClicked) {
+            val nowMs = System.currentTimeMillis()
+            if (!termsClicked || (termsAttempts < 3 && nowMs - termsClickedAt > 4000)) {
                 termsClicked = true
+                termsClickedAt = nowMs
+                termsAttempts++
                 status("در انتظار تأیید قوانین پیکوفایل…")
-                webView?.evaluateJavascript(acceptTermsJs, null)
+                if (termsAttempts >= 2) {
+                    // JS click did not take: real touch on checkbox, then button.
+                    webView?.evaluateJavascript("window.__fsTerms=false;", null)
+                    touchElement("check")
+                    handler.postDelayed({ if (!finished) touchElement("terms") }, 700)
+                } else {
+                    webView?.evaluateJavascript(acceptTermsJs, null)
+                }
             }
         } else if (termsClicked && chooserSupplied) {
             // Modal gone after acceptance; allow a fresh accept if it
