@@ -162,8 +162,18 @@ class PicoEngine(private val context: Context) {
             var i=document.querySelector('input[type=file]');
             if(i){ el=(i.labels&&i.labels[0])||i.parentElement||i; }
           } else if('$mode'==='check'){
-            el=document.querySelector('input[type=checkbox]');
-            if(el&&(el.labels&&el.labels[0])) el=el.labels[0];
+            var bestLen2=1e9;
+            var els2=document.querySelectorAll('label,span,div,p');
+            for(var j2=0;j2<els2.length;j2++){
+              var t2=(els2[j2].innerText||'').trim();
+              if(t2.indexOf('با قوانین و مقررات پیکوفایل موافقم')>=0 && t2.length<bestLen2){
+                bestLen2=t2.length; el=els2[j2];
+              }
+            }
+            if(!el){
+              el=document.querySelector('input[type=checkbox]');
+              if(el&&(el.labels&&el.labels[0])) el=el.labels[0];
+            }
           } else {
             var want=('$mode'==='terms')?['تایید و ادامه']:
               ['آپلود فایل','فایل‌ها را اینجا رها کنید','از کامپیوتر انتخاب کنید','انتخاب فایل'];
@@ -226,11 +236,12 @@ class PicoEngine(private val context: Context) {
         })()
     """.trimIndent()
 
-    // Only runs when the terms modal is actually present («تایید و ادامه»
-    // visible), and the in-page guard makes it fire once per modal.
+    // Terms auto-accept (the exact broken link: Akxell had to tick the
+    // checkbox and tap «تایید و ادامه» himself in v0.1.1). Click the
+    // label/text element, verify checked (never toggle a checked box
+    // off), dispatch input/change, wait for the button to enable, click.
     private val acceptTermsJs = """
         (function(){
-          if(window.__fsTerms) return 'already';
           var els=document.querySelectorAll('button,a,input[type=button],input[type=submit]');
           var btn=null;
           for(var j=0;j<els.length;j++){
@@ -238,13 +249,46 @@ class PicoEngine(private val context: Context) {
             if(label.indexOf('تایید و ادامه')>=0){ btn=els[j]; break; }
           }
           if(!btn) return 'waiting';
-          window.__fsTerms=true;
-          var boxes=document.querySelectorAll('input[type=checkbox]');
-          for(var i=0;i<boxes.length;i++){ if(!boxes[i].checked) boxes[i].click(); }
-          setTimeout(function(){ try{ btn.click(); }catch(e){} },350);
+          var box=document.querySelector('input[type=checkbox]');
+          if(box && !box.checked){
+            var best=null,bestLen=1e9;
+            var cand=document.querySelectorAll('label,span,div,p');
+            for(var k=0;k<cand.length;k++){
+              var t=(cand[k].innerText||'').trim();
+              if(t.indexOf('با قوانین و مقررات پیکوفایل موافقم')>=0 && t.length<bestLen){
+                bestLen=t.length; best=cand[k];
+              }
+            }
+            if(best) best.click();
+            if(!box.checked) box.click();
+            try{ box.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+            try{ box.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+          }
+          var tries=0;
+          var iv=setInterval(function(){
+            tries++;
+            var b=document.querySelector('input[type=checkbox]');
+            if((!b||b.checked) && !btn.disabled){
+              clearInterval(iv);
+              try{ btn.click(); }catch(e){}
+            } else if(tries>20){ clearInterval(iv); }
+          },200);
           return 'accepted';
         })()
     """.trimIndent()
+
+    private val checkboxCheckedJs =
+        "(function(){var c=document.querySelector('input[type=checkbox]');" +
+            "return c?String(c.checked):'none';})()"
+
+    /** Touch fallback: tick only if unchecked, then touch confirm. */
+    private fun touchTermsSequence() {
+        webView?.evaluateJavascript(checkboxCheckedJs) { result ->
+            if (finished) return@evaluateJavascript
+            if (result?.trim('"') != "true") touchElement("check")
+            handler.postDelayed({ if (!finished) touchElement("terms") }, 900)
+        }
+    }
 
     private val clickDeleteJs = """
         (function(){
@@ -481,7 +525,6 @@ class PicoEngine(private val context: Context) {
         termsClicked = false
         termsAttempts = 0
         status("آپلود شروع نشد؛ یک بار دیگه فایل رو به صفحه می‌دم…")
-        webView?.evaluateJavascript("window.__fsTerms=false;", null)
         tryClickSelect()
     }
 
@@ -611,10 +654,8 @@ class PicoEngine(private val context: Context) {
                 termsAttempts++
                 status("در انتظار تأیید قوانین پیکوفایل…")
                 if (termsAttempts >= 2) {
-                    // JS click did not take: real touch on checkbox, then button.
-                    webView?.evaluateJavascript("window.__fsTerms=false;", null)
-                    touchElement("check")
-                    handler.postDelayed({ if (!finished) touchElement("terms") }, 700)
+                    // JS click did not take: real touch tick + confirm.
+                    touchTermsSequence()
                 } else {
                     webView?.evaluateJavascript(acceptTermsJs, null)
                 }
@@ -623,8 +664,7 @@ class PicoEngine(private val context: Context) {
             // Modal gone after acceptance; allow a fresh accept if it
             // reappears on the selection retry.
             termsClicked = false
-            webView?.evaluateJavascript("window.__fsTerms=false;", null)
-        }
+            }
 
         // Progress: «0 B / 3.6 KB (0%)» (digits already normalized)
         val pctMatch = Regex("""\((\d{1,3})%\)""").find(text)
