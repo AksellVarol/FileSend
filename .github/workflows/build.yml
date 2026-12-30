@@ -21,8 +21,8 @@ jobs:
           gradle wrapper --gradle-version 8.7
           ./gradlew assembleDebug --stacktrace
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk FileSend-v0.1.0-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk FileSend-v0.1.1-debug.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: FileSend-v0.1.0-debug
-          path: FileSend-v0.1.0-debug.apk
+          name: FileSend-v0.1.1-debug
+          path: FileSend-v0.1.1-debug.apk
