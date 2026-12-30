@@ -27,8 +27,11 @@ import org.json.JSONTokener
  * without VPN, on a connection fast enough that 1% should appear in ~17s):
  * the v0.1.0 WebView was never attached to a window, so Android/Chromium
  * could throttle its timers and the programmatic file-input click never
- * reliably opened the chooser. Now the WebView is VISIBLE inside the upload
- * screen while the app is foreground (attachTo), the start sequence is a
+ * reliably opened the chooser. v0.1.1 showed the page visibly and upload
+ * worked on-phone (2%, 0.3 MB/s); v0.1.2 hides it again at the user's
+ * request but keeps it ATTACHED to the activity window at full size,
+ * alpha 0, behind the opaque UI (never GONE/INVISIBLE/detached). The
+ * start sequence is a
  * proper state machine with retries, every step reports a Persian status
  * line, and stuck-at-0% fails visibly within ~50s instead of silently.
  *
@@ -185,7 +188,7 @@ class PicoEngine(private val context: Context) {
 
     fun currentWebView(): WebView? = webView
 
-    /** Show the upload page inside the activity so it actually runs. */
+    /** Attach (hidden, alpha 0, behind UI) so the page actually runs. */
     fun attachTo(container: FrameLayout, activityContext: Context) {
         val wv = webView ?: return
         contextWrapper.baseContext = activityContext
@@ -198,6 +201,9 @@ class PicoEngine(private val context: Context) {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        wv.alpha = 0f
+        wv.isClickable = false
+        wv.isFocusable = false
         wv.onResume()
         wv.resumeTimers()
     }
@@ -376,7 +382,7 @@ class PicoEngine(private val context: Context) {
             } else {
                 fail(
                     "انتخاب‌گر فایل پیکوفایل باز نشد و آپلود شروع نشد. " +
-                        "صفحه پیکوفایل پایین صفحه رو ببین و دوباره تلاش کن."
+                        "دوباره تلاش کن."
                 )
             }
         }, 8000)
@@ -441,7 +447,7 @@ class PicoEngine(private val context: Context) {
             } else {
                 fail(
                     "آپلود روی صفر درصد موند و جلو نرفت. " +
-                        "صفحه پیکوفایل پایین صفحه رو ببین؛ اگه اونجا هم آپلودی نیست، دوباره تلاش کن."
+                        "دوباره تلاش کن."
                 )
             }
             return
