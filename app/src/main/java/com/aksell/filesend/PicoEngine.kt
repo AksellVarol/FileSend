@@ -2,9 +2,11 @@ package com.aksell.filesend
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -14,11 +16,21 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
  * Drives Picofile's own web page in a WebView (no guessed upload API endpoint).
+ *
+ * v0.1.1 fix after on-phone failure (stuck at 0% for 2+ minutes, with and
+ * without VPN, on a connection fast enough that 1% should appear in ~17s):
+ * the v0.1.0 WebView was never attached to a window, so Android/Chromium
+ * could throttle its timers and the programmatic file-input click never
+ * reliably opened the chooser. Now the WebView is VISIBLE inside the upload
+ * screen while the app is foreground (attachTo), the start sequence is a
+ * proper state machine with retries, every step reports a Persian status
+ * line, and stuck-at-0% fails visibly within ~50s instead of silently.
  *
  * Verified page behaviour (2026-12-30):
  * - Homepage offers upload without account; first file selection shows a terms
@@ -32,13 +44,11 @@ import org.json.JSONTokener
  *   «فایل حذف شد» / «این فایل با موفقیت حذف شد و دیگر در دسترس نیست.»
  *
  * Links are extracted by value pattern, never by DOM id/class.
- * The WebView lives in UploadService (foreground), 1px/offscreen with software
- * rendering; a Kotlin-side poll backs up the in-page JS interval in case
- * Android throttles timers of a non-visible WebView.
  */
 class PicoEngine(private val context: Context) {
 
     interface UploadCallback {
+        fun onStatus(message: String)
         fun onProgress(percent: Int, loadedBytes: Long, totalBytes: Long)
         fun onDone(pageLink: String, deleteLink: String)
         fun onError(message: String)
@@ -50,6 +60,7 @@ class PicoEngine(private val context: Context) {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val contextWrapper = MutableContextWrapper(context)
     private var webView: WebView? = null
     private var pollRunnable: Runnable? = null
     private var finished = true
@@ -58,25 +69,33 @@ class PicoEngine(private val context: Context) {
     private var uploadCb: UploadCallback? = null
     private var pendingUri: Uri? = null
     private var fileSize: Long = -1
-    private var chooserSupplied = false
     private var pageLoaded = false
+    private var clickAttempts = 0
+    private var chooserSupplied = false
+    private var suppliedAt = 0L
+    private var retriedSelection = false
+    private var termsClicked = false
     private var sawPercent = false
     private var lastPercent = -1
     private var lastProgressAt = 0L
     private var startedAt = 0L
     private var completeSince = 0L
+    private var uploadingStatusSent = false
 
     // ---- delete state ----
     private var deleteCb: DeleteCallback? = null
     private var deleteStartedAt = 0L
+    private var deleteClicked = false
 
     private val collectJs = """
         (function(){
           var vs=[];
           var inputs=document.querySelectorAll('input');
           for(var i=0;i<inputs.length;i++){ if(inputs[i].value) vs.push(inputs[i].value); }
+          var fi=document.querySelector('input[type=file]');
+          var fc=(fi&&fi.files)?fi.files.length:-1;
           var t=document.body?document.body.innerText:'';
-          return JSON.stringify({t:t.slice(0,9000),v:vs});
+          return JSON.stringify({t:t.slice(0,9000),v:vs,f:fc});
         })()
     """.trimIndent()
 
@@ -88,32 +107,61 @@ class PicoEngine(private val context: Context) {
               var vs=[];
               var inputs=document.querySelectorAll('input');
               for(var i=0;i<inputs.length;i++){ if(inputs[i].value) vs.push(inputs[i].value); }
+              var fi=document.querySelector('input[type=file]');
+              var fc=(fi&&fi.files)?fi.files.length:-1;
               var t=document.body?document.body.innerText:'';
-              FileSendBridge.onPage(JSON.stringify({t:t.slice(0,9000),v:vs}));
+              FileSendBridge.onPage(JSON.stringify({t:t.slice(0,9000),v:vs,f:fc}));
             }catch(e){}
           },700);
           return 'installed';
         })()
     """.trimIndent()
 
-    private val clickFileInputJs = """
+    // Attempt 1/3: click the file input. Attempt 2: click the dropzone text
+    // element, in case the page wires selection through it instead.
+    private fun clickSelectJs(attempt: Int): String = """
         (function(){
           var i=document.querySelector('input[type=file]');
-          if(i){ i.click(); return 'clicked'; }
+          if($attempt===2){
+            var els=document.querySelectorAll('div,span,p,label,button');
+            for(var j=0;j<els.length;j++){
+              var label=(els[j].innerText||'');
+              if(label.indexOf('فایل‌ها را اینجا رها کنید')>=0 ||
+                 label.indexOf('از کامپیوتر انتخاب کنید')>=0){ els[j].click(); return 'dropzone'; }
+            }
+          }
+          if(i){ i.click(); return 'input'; }
           return 'none';
         })()
     """.trimIndent()
 
+    private val dispatchChangeJs = """
+        (function(){
+          var i=document.querySelector('input[type=file]');
+          if(!i) return 'none';
+          try{ i.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+          try{ i.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+          return 'files:'+((i.files)?i.files.length:-1);
+        })()
+    """.trimIndent()
+
+    // Only runs when the terms modal is actually present («تایید و ادامه»
+    // visible), and the in-page guard makes it fire once per modal.
     private val acceptTermsJs = """
         (function(){
-          var boxes=document.querySelectorAll('input[type=checkbox]');
-          for(var i=0;i<boxes.length;i++){ if(!boxes[i].checked) boxes[i].click(); }
+          if(window.__fsTerms) return 'already';
           var els=document.querySelectorAll('button,a,input[type=button],input[type=submit]');
+          var btn=null;
           for(var j=0;j<els.length;j++){
             var label=(els[j].innerText||els[j].value||'');
-            if(label.indexOf('تایید و ادامه')>=0){ els[j].click(); return 'accepted'; }
+            if(label.indexOf('تایید و ادامه')>=0){ btn=els[j]; break; }
           }
-          return 'waiting';
+          if(!btn) return 'waiting';
+          window.__fsTerms=true;
+          var boxes=document.querySelectorAll('input[type=checkbox]');
+          for(var i=0;i<boxes.length;i++){ if(!boxes[i].checked) boxes[i].click(); }
+          setTimeout(function(){ try{ btn.click(); }catch(e){} },350);
+          return 'accepted';
         })()
     """.trimIndent()
 
@@ -135,10 +183,34 @@ class PicoEngine(private val context: Context) {
         }
     }
 
+    fun currentWebView(): WebView? = webView
+
+    /** Show the upload page inside the activity so it actually runs. */
+    fun attachTo(container: FrameLayout, activityContext: Context) {
+        val wv = webView ?: return
+        contextWrapper.baseContext = activityContext
+        if (wv.parent === container) return
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        container.addView(
+            wv,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        wv.onResume()
+        wv.resumeTimers()
+    }
+
+    fun detach() {
+        val wv = webView ?: return
+        (wv.parent as? ViewGroup)?.removeView(wv)
+        contextWrapper.baseContext = context
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun newWebView(): WebView {
-        val wv = WebView(context)
-        wv.setLayerType(WebView.LAYER_TYPE_SOFTWARE, null)
+        val wv = WebView(contextWrapper)
         with(wv.settings) {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -147,8 +219,14 @@ class PicoEngine(private val context: Context) {
             mediaPlaybackRequiresUserGesture = false
             javaScriptCanOpenWindowsAutomatically = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            @Suppress("DEPRECATION")
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
-        CookieManager.getInstance().setAcceptCookie(true)
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(wv, true)
         wv.addJavascriptInterface(Bridge(), "FileSendBridge")
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(
@@ -159,7 +237,14 @@ class PicoEngine(private val context: Context) {
                 val uri = pendingUri
                 if (uri != null && callback != null) {
                     chooserSupplied = true
+                    suppliedAt = System.currentTimeMillis()
+                    status("فایل به صفحه داده شد؛ منتظر شروع آپلودم…")
                     callback.onReceiveValue(arrayOf(uri))
+                    // Some frameworks miss the native change event when the
+                    // value is supplied programmatically; nudge it.
+                    handler.postDelayed({
+                        if (!finished) webView?.evaluateJavascript(dispatchChangeJs, null)
+                    }, 600)
                 } else {
                     callback?.onReceiveValue(null)
                 }
@@ -168,8 +253,15 @@ class PicoEngine(private val context: Context) {
         }
         wv.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
+                val firstLoad = !pageLoaded
                 pageLoaded = true
                 view?.evaluateJavascript(installBridgeJs, null)
+                if (firstLoad && uploadCb != null && !finished) {
+                    status("صفحه پیکوفایل باز شد؛ فایل رو بهش می‌دم…")
+                    // Short hydration delay: clicking before the page's own
+                    // handlers attach can set the file on a replaced input.
+                    handler.postDelayed({ tryClickSelect() }, 1500)
+                }
             }
 
             override fun onReceivedError(
@@ -183,6 +275,10 @@ class PicoEngine(private val context: Context) {
             }
         }
         return wv
+    }
+
+    private fun status(message: String) {
+        uploadCb?.onStatus(message)
     }
 
     private fun startPolling() {
@@ -216,6 +312,8 @@ class PicoEngine(private val context: Context) {
     private fun cleanup() {
         finished = true
         stopPolling()
+        handler.removeCallbacksAndMessages(null)
+        detach()
         webView?.let { wv ->
             try {
                 wv.stopLoading()
@@ -247,17 +345,54 @@ class PicoEngine(private val context: Context) {
         deleteCb = null
         pendingUri = uri
         fileSize = size
-        chooserSupplied = false
         pageLoaded = false
+        clickAttempts = 0
+        chooserSupplied = false
+        suppliedAt = 0L
+        retriedSelection = false
+        termsClicked = false
         sawPercent = false
         lastPercent = -1
         completeSince = 0L
+        uploadingStatusSent = false
         startedAt = System.currentTimeMillis()
         lastProgressAt = startedAt
+        status("در حال باز کردن پیکوفایل…")
         val wv = newWebView()
         webView = wv
         wv.loadUrl("https://www.picofile.com/")
         startPolling()
+    }
+
+    private fun tryClickSelect() {
+        if (finished || uploadCb == null || chooserSupplied || sawPercent) return
+        clickAttempts++
+        status("فایل رو به صفحه می‌دم… (تلاش ${clickAttempts})")
+        webView?.evaluateJavascript(clickSelectJs(clickAttempts), null)
+        handler.postDelayed({
+            if (finished || chooserSupplied || sawPercent) return@postDelayed
+            if (clickAttempts < 3) {
+                tryClickSelect()
+            } else {
+                fail(
+                    "انتخاب‌گر فایل پیکوفایل باز نشد و آپلود شروع نشد. " +
+                        "صفحه پیکوفایل پایین صفحه رو ببین و دوباره تلاش کن."
+                )
+            }
+        }, 8000)
+    }
+
+    private fun retrySelectionOnce() {
+        retriedSelection = true
+        chooserSupplied = false
+        suppliedAt = 0L
+        sawPercent = false
+        lastPercent = -1
+        clickAttempts = 0
+        termsClicked = false
+        status("آپلود شروع نشد؛ یک بار دیگه فایل رو به صفحه می‌دم…")
+        webView?.evaluateJavascript("window.__fsTerms=false;", null)
+        tryClickSelect()
     }
 
     // ---------------- delete ----------------
@@ -268,6 +403,7 @@ class PicoEngine(private val context: Context) {
         deleteCb = cb
         uploadCb = null
         pageLoaded = false
+        deleteClicked = false
         deleteStartedAt = System.currentTimeMillis()
         val wv = newWebView()
         webView = wv
@@ -294,9 +430,23 @@ class PicoEngine(private val context: Context) {
             return
         }
         if (uploadCb == null) return
-        if (!sawPercent && now - startedAt > 120_000) {
-            fail("آپلود شروع نشد. شاید پیکوفایل این فایل رو قبول نمی‌کنه یا اینترنت قطعه.")
-        } else if (sawPercent && lastPercent in 0..99 && now - lastProgressAt > 240_000) {
+        // Stuck at 0% (or no percent at all) after the file was handed to
+        // the page: retry selection once at ~50s, then fail visibly.
+        // v0.1.0 waited 120-240s and the user saw only a silent ۰٪.
+        if (chooserSupplied && lastPercent <= 0 && suppliedAt > 0 &&
+            now - suppliedAt > 50_000
+        ) {
+            if (!retriedSelection) {
+                retrySelectionOnce()
+            } else {
+                fail(
+                    "آپلود روی صفر درصد موند و جلو نرفت. " +
+                        "صفحه پیکوفایل پایین صفحه رو ببین؛ اگه اونجا هم آپلودی نیست، دوباره تلاش کن."
+                )
+            }
+            return
+        }
+        if (sawPercent && lastPercent in 1..99 && now - lastProgressAt > 240_000) {
             fail("آپلود متوقف شد و جلو نمی‌ره. اینترنت رو بررسی کن و دوباره تلاش کن.")
         }
     }
@@ -308,13 +458,30 @@ class PicoEngine(private val context: Context) {
         } catch (e: Exception) {
             return
         }
-        val text = obj.optString("t")
+        val text = normalizeDigits(obj.optString("t"))
         val values = ArrayList<String>()
         val arr = obj.optJSONArray("v")
         if (arr != null) {
             for (i in 0 until arr.length()) values.add(arr.optString(i))
         }
         if (deleteCb != null) handleDeletePage(text) else handleUploadPage(text, values)
+    }
+
+    /** Persian/Arabic digits and ٪ -> ASCII, so progress parsing works either way. */
+    private fun normalizeDigits(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (c in s) {
+            sb.append(
+                when (c) {
+                    in '۰'..'۹' -> '0' + (c - '۰')
+                    in '٠'..'٩' -> '0' + (c - '٠')
+                    '٪' -> '%'
+                    '٫' -> '.'
+                    else -> c
+                }
+            )
+        }
+        return sb.toString()
     }
 
     private fun handleDeletePage(text: String) {
@@ -326,7 +493,8 @@ class PicoEngine(private val context: Context) {
                 cleanup()
                 cb?.onDone()
             }
-            text.contains("بله، حذف کن") -> {
+            text.contains("بله، حذف کن") && !deleteClicked -> {
+                deleteClicked = true
                 webView?.evaluateJavascript(clickDeleteJs, null)
             }
         }
@@ -344,17 +512,21 @@ class PicoEngine(private val context: Context) {
             return
         }
 
-        // Terms modal on first selection
-        if (text.contains("تایید و ادامه") || text.contains("قوانین و مقررات پیکوفایل")) {
-            webView?.evaluateJavascript(acceptTermsJs, null)
+        // Terms modal: only when it is actually present, once per appearance.
+        if (text.contains("تایید و ادامه")) {
+            if (!termsClicked) {
+                termsClicked = true
+                status("در انتظار تأیید قوانین پیکوفایل…")
+                webView?.evaluateJavascript(acceptTermsJs, null)
+            }
+        } else if (termsClicked && chooserSupplied) {
+            // Modal gone after acceptance; allow a fresh accept if it
+            // reappears on the selection retry.
+            termsClicked = false
+            webView?.evaluateJavascript("window.__fsTerms=false;", null)
         }
 
-        // Kick off file selection once the page is up
-        if (pageLoaded && !chooserSupplied && !sawPercent) {
-            webView?.evaluateJavascript(clickFileInputJs, null)
-        }
-
-        // Progress: «0 B / 3.6 KB (0%)»
+        // Progress: «0 B / 3.6 KB (0%)» (digits already normalized)
         val pctMatch = Regex("""\((\d{1,3})%\)""").find(text)
         if (pctMatch != null) {
             val pct = pctMatch.groupValues[1].toInt().coerceIn(0, 100)
@@ -362,6 +534,10 @@ class PicoEngine(private val context: Context) {
             if (pct != lastPercent) {
                 lastPercent = pct
                 lastProgressAt = System.currentTimeMillis()
+            }
+            if (pct > 0 && !uploadingStatusSent) {
+                uploadingStatusSent = true
+                status("در حال آپلود…")
             }
             val loaded = parseLoadedBytes(text) ?: if (fileSize > 0) fileSize * pct / 100 else -1L
             cb.onProgress(pct, loaded, fileSize)
@@ -404,13 +580,14 @@ class PicoEngine(private val context: Context) {
     }
 
     private fun parseLoadedBytes(text: String): Long? {
-        val m = Regex("""([\d.]+)\s*(B|KB|MB|GB)\s*/\s*([\d.]+)\s*(B|KB|MB|GB)""").find(text)
-            ?: return null
+        val m = Regex(
+            """([\d.]+)\s*(B|KB|MB|GB|بایت|کیلوبایت|مگابایت|گیگابایت)\s*/\s*([\d.]+)\s*(B|KB|MB|GB|بایت|کیلوبایت|مگابایت|گیگابایت)"""
+        ).find(text) ?: return null
         val value = m.groupValues[1].toDoubleOrNull() ?: return null
         val mult = when (m.groupValues[2]) {
-            "KB" -> 1024.0
-            "MB" -> 1024.0 * 1024
-            "GB" -> 1024.0 * 1024 * 1024
+            "KB", "کیلوبایت" -> 1024.0
+            "MB", "مگابایت" -> 1024.0 * 1024
+            "GB", "گیگابایت" -> 1024.0 * 1024 * 1024
             else -> 1.0
         }
         return (value * mult).toLong()
